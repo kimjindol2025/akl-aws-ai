@@ -1,0 +1,71 @@
+;; AWS Rekognition 헬퍼 (이미지 AI 분석)
+;; sigv4.fl 로드 후 사용
+
+(defn rekog-host [$region]
+  (str "rekognition." $region ".amazonaws.com"))
+
+(defn rekog-call [$cfg $target $body-map]
+  (let [[$region (get $cfg "region")]
+        [$host   (rekog-host $region)]
+        [$body   (json_stringify $body-map)]
+        [$sign   (aws-sign4 $cfg {:method "POST" :path "/" :host $host :service "rekognition" :body $body})]
+        [$url    (str "https://" $host "/")]
+        [$hdrs   {"Content-Type"  "application/x-amz-json-1.1"
+                  "X-Amz-Target" $target
+                  "Authorization" (get $sign "Authorization")
+                  "x-amz-date"   (get $sign "x-amz-date")
+                  "Host"         $host}]
+        [$res    (http_request "POST" $url $hdrs $body)]
+        [$status (get $res "status")]
+        [$ok     (and (>= $status 200) (< $status 300))]]
+    {:ok $ok :status $status :data (json_parse (get $res "body"))}))
+
+;; 이미지 소스 헬퍼 (Base64 또는 S3)
+(defn img-bytes [$b64]    {"Bytes" $b64})
+(defn img-s3 [$bucket $key $version]
+  {"S3Object" (if $version
+    {"Bucket" $bucket "Name" $key "Version" $version}
+    {"Bucket" $bucket "Name" $key})})
+
+;; 객체/장면 감지
+(defn rekog-detect-labels [$cfg $image $max-labels $min-confidence]
+  (rekog-call $cfg "RekognitionService.DetectLabels"
+    {"Image"         $image
+     "MaxLabels"     (or $max-labels 20)
+     "MinConfidence" (or $min-confidence 70)}))
+
+;; 얼굴 감지
+(defn rekog-detect-faces [$cfg $image $attributes]
+  (rekog-call $cfg "RekognitionService.DetectFaces"
+    {"Image"      $image
+     "Attributes" (or $attributes ["DEFAULT"])}))
+
+;; 유명인 인식
+(defn rekog-recognize-celebrities [$cfg $image]
+  (rekog-call $cfg "RekognitionService.RecognizeCelebrities"
+    {"Image" $image}))
+
+;; 텍스트 추출 (OCR)
+(defn rekog-detect-text [$cfg $image]
+  (rekog-call $cfg "RekognitionService.DetectText"
+    {"Image" $image}))
+
+;; 부적절 콘텐츠 감지
+(defn rekog-detect-moderation [$cfg $image $min-confidence]
+  (rekog-call $cfg "RekognitionService.DetectModerationLabels"
+    {"Image"         $image
+     "MinConfidence" (or $min-confidence 60)}))
+
+;; 얼굴 비교 (두 이미지)
+(defn rekog-compare-faces [$cfg $source-image $target-image $similarity-threshold]
+  (rekog-call $cfg "RekognitionService.CompareFaces"
+    {"SourceImage"         $source-image
+     "TargetImage"         $target-image
+     "SimilarityThreshold" (or $similarity-threshold 80)}))
+
+;; 커스텀 라벨 감지
+(defn rekog-detect-custom-labels [$cfg $image $model-arn $min-confidence]
+  (rekog-call $cfg "RekognitionService.DetectCustomLabels"
+    {"Image"          $image
+     "ProjectVersionArn" $model-arn
+     "MinConfidence"  (or $min-confidence 70)}))

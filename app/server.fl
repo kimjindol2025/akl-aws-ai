@@ -1,0 +1,304 @@
+;; akl-aws-ai — Rekognition + Comprehend 제어 게이트웨이
+;; FreeLang v11 | Port: 40302 | Month 3
+
+(define PORT 40302)
+(define SERVICE_NAME "akl-aws-ai")
+(define DB "/root/kim/akl-aws-ai/data/aws-ai.sqlite")
+(define USERINFO_URL "http://localhost:39000/api/auth/userinfo")
+(define CFG_API "http://localhost:40300/api/aws/config")
+
+(load "/root/kim/akl-lib/mariadb.fl")
+(load "/root/kim/akl-lib/auth.fl")
+(load "/root/kim/akl-lib/response.fl")
+(load "/root/kim/akl-aws-ai/lib/sigv4.fl")
+(load "/root/kim/akl-aws-ai/lib/rekognition.fl")
+(load "/root/kim/akl-aws-ai/lib/comprehend.fl")
+
+;; ── DB 초기화 ───────────────────────────────────────────────────
+
+(db_create DB "CREATE TABLE IF NOT EXISTS ai_logs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  service TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  input_summary TEXT,
+  result_summary TEXT,
+  ok INTEGER DEFAULT 0,
+  called_at TEXT
+)")
+
+;; ── 헬퍼 ────────────────────────────────────────────────────────
+
+(defn get-cfg [$uid $token]
+  (let [[$res  (http_request "GET" CFG_API
+                 {"Authorization" (str "Bearer " $token)} "")]
+        [$body (json_parse (get $res "body"))]]
+    (if (not (get $body "success")) nil
+      (let [[$d (get $body "data")]]
+        {:access-key (get $d "access_key")
+         :secret     (get $d "secret")
+         :region     (get $d "region")}))))
+
+(defn get-token [$req]
+  (let [[$auth (server_req_header $req "authorization")]]
+    (if (and $auth (> (length $auth) 7))
+      (substring $auth 7 (length $auth)) nil)))
+
+(defn log-ai [$uid $svc $op $input $result]
+  (db_exec DB
+    "INSERT INTO ai_logs (id,user_id,service,operation,input_summary,result_summary,ok,called_at) VALUES (?,?,?,?,?,?,?,?)"
+    [(str "ai-" (now_ms)) $uid $svc $op
+     (str_slice (str $input) 0 100)
+     (str_slice (json_stringify (get $result "data")) 0 200)
+     (if (get $result "ok") 1 0)
+     (now_iso)]))
+
+;; ── 헬스 ────────────────────────────────────────────────────────
+
+(server_get "/health" (fn []
+  (res-ok {:service SERVICE_NAME :status "ok" :version "1.0.0"
+           :month 3 :features ["rekognition" "comprehend"]})))
+
+;; ══════════════════════════════════════════════════════════════
+;; Rekognition 엔드포인트
+;; ══════════════════════════════════════════════════════════════
+
+;; POST /api/rekog/labels — 객체/장면 감지
+;; body: {image_b64, max_labels, min_confidence} 또는 {s3_bucket, s3_key}
+(server_post "/api/rekog/labels" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body  (json_parse (server_req_body req))]
+            [$cfg   (get-cfg $uid $token)]
+            [$image (if (get $body "image_b64")
+                      (img-bytes (get $body "image_b64"))
+                      (img-s3 (get $body "s3_bucket") (get $body "s3_key") nil))]]
+        (if (nil? $cfg) (res-err 400 "AWS 자격증명이 없습니다")
+          (let [[$r (rekog-detect-labels $cfg $image
+                      (get $body "max_labels")
+                      (get $body "min_confidence"))]]
+            (log-ai $uid "rekognition" "detect-labels" "image" $r)
+            (if (get $r "ok")
+              (res-ok {:labels (or (get (get $r "data") "Labels") [])
+                       :count  (length (or (get (get $r "data") "Labels") []))})
+              (res-err 502 (str "Rekognition 오류: " (json_stringify (get $r "data"))))))))))))
+
+;; POST /api/rekog/faces — 얼굴 감지
+(server_post "/api/rekog/faces" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body  (json_parse (server_req_body req))]
+            [$cfg   (get-cfg $uid $token)]
+            [$image (if (get $body "image_b64")
+                      (img-bytes (get $body "image_b64"))
+                      (img-s3 (get $body "s3_bucket") (get $body "s3_key") nil))]]
+        (if (nil? $cfg) (res-err 400 "AWS 자격증명이 없습니다")
+          (let [[$r (rekog-detect-faces $cfg $image (get $body "attributes"))]]
+            (log-ai $uid "rekognition" "detect-faces" "image" $r)
+            (if (get $r "ok")
+              (res-ok {:faces       (or (get (get $r "data") "FaceDetails") [])
+                       :face-count  (length (or (get (get $r "data") "FaceDetails") []))})
+              (res-err 502 (str "FaceDetect 오류: " (json_stringify (get $r "data"))))))))))))
+
+;; POST /api/rekog/text — 텍스트 추출 (OCR)
+(server_post "/api/rekog/text" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body  (json_parse (server_req_body req))]
+            [$cfg   (get-cfg $uid $token)]
+            [$image (if (get $body "image_b64")
+                      (img-bytes (get $body "image_b64"))
+                      (img-s3 (get $body "s3_bucket") (get $body "s3_key") nil))]]
+        (if (nil? $cfg) (res-err 400 "AWS 자격증명이 없습니다")
+          (let [[$r (rekog-detect-text $cfg $image)]
+                [$detections (or (get (get $r "data") "TextDetections") [])]
+                [$lines (filter (fn [$t] (= (get $t "Type") "LINE")) $detections)]
+                [$full-text (reduce (fn [$acc $t] (str $acc (get $t "DetectedText") "\n")) "" $lines)]]
+            (log-ai $uid "rekognition" "detect-text" "image" $r)
+            (if (get $r "ok")
+              (res-ok {:text        $full-text
+                       :detections  $detections
+                       :line-count  (length $lines)})
+              (res-err 502 (str "OCR 오류: " (json_stringify (get $r "data"))))))))))))
+
+;; POST /api/rekog/moderation — 부적절 콘텐츠 감지
+(server_post "/api/rekog/moderation" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body  (json_parse (server_req_body req))]
+            [$cfg   (get-cfg $uid $token)]
+            [$image (if (get $body "image_b64")
+                      (img-bytes (get $body "image_b64"))
+                      (img-s3 (get $body "s3_bucket") (get $body "s3_key") nil))]]
+        (if (nil? $cfg) (res-err 400 "AWS 자격증명이 없습니다")
+          (let [[$r    (rekog-detect-moderation $cfg $image (get $body "min_confidence"))]
+                [$mods (or (get (get $r "data") "ModerationLabels") [])]]
+            (log-ai $uid "rekognition" "moderation" "image" $r)
+            (if (get $r "ok")
+              (res-ok {:safe            (= (length $mods) 0)
+                       :moderation-labels $mods
+                       :count           (length $mods)})
+              (res-err 502 (str "Moderation 오류: " (json_stringify (get $r "data"))))))))))))
+
+;; POST /api/rekog/celebrities — 유명인 인식
+(server_post "/api/rekog/celebrities" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body  (json_parse (server_req_body req))]
+            [$cfg   (get-cfg $uid $token)]
+            [$image (if (get $body "image_b64")
+                      (img-bytes (get $body "image_b64"))
+                      (img-s3 (get $body "s3_bucket") (get $body "s3_key") nil))]]
+        (if (nil? $cfg) (res-err 400 "AWS 자격증명이 없습니다")
+          (let [[$r (rekog-recognize-celebrities $cfg $image)]]
+            (log-ai $uid "rekognition" "celebrities" "image" $r)
+            (if (get $r "ok")
+              (res-ok {:celebrities (or (get (get $r "data") "CelebrityFaces") [])
+                       :unrecognized (or (get (get $r "data") "UnrecognizedFaces") [])})
+              (res-err 502 (str "Celebrity 오류: " (json_stringify (get $r "data"))))))))))))
+
+;; ══════════════════════════════════════════════════════════════
+;; Comprehend 엔드포인트
+;; ══════════════════════════════════════════════════════════════
+
+;; POST /api/nlp/sentiment — 감정 분석
+(server_post "/api/nlp/sentiment" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body (json_parse (server_req_body req))]
+            [$text (get $body "text")]
+            [$lang (or (get $body "language") "ko")]
+            [$cfg  (get-cfg $uid $token)]]
+        (cond
+          [(nil? $cfg)  (res-err 400 "AWS 자격증명이 없습니다")]
+          [(nil? $text) (res-err 400 "text 필드가 필요합니다")]
+          [true
+            (let [[$r (comp-detect-sentiment $cfg $text $lang)]
+                  [$d (get $r "data")]]
+              (log-ai $uid "comprehend" "sentiment" (str_slice $text 0 50) $r)
+              (if (get $r "ok")
+                (res-ok {:sentiment       (get $d "Sentiment")
+                         :scores          (get $d "SentimentScore")
+                         :text-preview    (str_slice $text 0 100)})
+                (res-err 502 (str "Sentiment 오류: " (json_stringify $d)))))]))))))
+
+;; POST /api/nlp/entities — 개체명 인식
+(server_post "/api/nlp/entities" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body (json_parse (server_req_body req))]
+            [$text (get $body "text")]
+            [$lang (or (get $body "language") "ko")]
+            [$cfg  (get-cfg $uid $token)]]
+        (cond
+          [(nil? $cfg)  (res-err 400 "AWS 자격증명이 없습니다")]
+          [(nil? $text) (res-err 400 "text 필드가 필요합니다")]
+          [true
+            (let [[$r (comp-detect-entities $cfg $text $lang)]
+                  [$entities (or (get (get $r "data") "Entities") [])]]
+              (log-ai $uid "comprehend" "entities" (str_slice $text 0 50) $r)
+              (if (get $r "ok")
+                (res-ok {:entities $entities :count (length $entities)})
+                (res-err 502 (str "Entities 오류: " (json_stringify (get $r "data"))))))]))))))
+
+;; POST /api/nlp/keyphrases — 핵심 구문 추출
+(server_post "/api/nlp/keyphrases" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body (json_parse (server_req_body req))]
+            [$text (get $body "text")]
+            [$lang (or (get $body "language") "ko")]
+            [$cfg  (get-cfg $uid $token)]]
+        (cond
+          [(nil? $cfg)  (res-err 400 "AWS 자격증명이 없습니다")]
+          [(nil? $text) (res-err 400 "text 필드가 필요합니다")]
+          [true
+            (let [[$r      (comp-detect-keyphrases $cfg $text $lang)]
+                  [$phrases (or (get (get $r "data") "KeyPhrases") [])]]
+              (log-ai $uid "comprehend" "keyphrases" (str_slice $text 0 50) $r)
+              (if (get $r "ok")
+                (res-ok {:keyphrases $phrases :count (length $phrases)})
+                (res-err 502 (str "KeyPhrases 오류: " (json_stringify (get $r "data"))))))]))))))
+
+;; POST /api/nlp/language — 언어 감지
+(server_post "/api/nlp/language" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body (json_parse (server_req_body req))]
+            [$text (get $body "text")]
+            [$cfg  (get-cfg $uid $token)]]
+        (cond
+          [(nil? $cfg)  (res-err 400 "AWS 자격증명이 없습니다")]
+          [(nil? $text) (res-err 400 "text 필드가 필요합니다")]
+          [true
+            (let [[$r  (comp-detect-language $cfg $text)]
+                  [$langs (or (get (get $r "data") "Languages") [])]]
+              (log-ai $uid "comprehend" "language" (str_slice $text 0 50) $r)
+              (if (get $r "ok")
+                (res-ok {:languages $langs
+                         :dominant  (if (> (length $langs) 0) (get $langs 0) nil)})
+                (res-err 502 (str "Language 오류: " (json_stringify (get $r "data"))))))]))))))
+
+;; POST /api/nlp/pii — 개인정보 감지
+(server_post "/api/nlp/pii" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body (json_parse (server_req_body req))]
+            [$text (get $body "text")]
+            [$lang (or (get $body "language") "en")]
+            [$cfg  (get-cfg $uid $token)]]
+        (cond
+          [(nil? $cfg)  (res-err 400 "AWS 자격증명이 없습니다")]
+          [(nil? $text) (res-err 400 "text 필드가 필요합니다")]
+          [true
+            (let [[$r       (comp-detect-pii $cfg $text $lang)]
+                  [$entities (or (get (get $r "data") "Entities") [])]]
+              (log-ai $uid "comprehend" "pii" (str_slice $text 0 50) $r)
+              (if (get $r "ok")
+                (res-ok {:pii-detected (> (length $entities) 0)
+                         :entities     $entities
+                         :count        (length $entities)})
+                (res-err 502 (str "PII 오류: " (json_stringify (get $r "data"))))))]))))))
+
+;; POST /api/nlp/batch-sentiment — 배치 감정 분석
+(server_post "/api/nlp/batch-sentiment" (fn [req]
+  (let [[$uid   (get-uid req)]
+        [$token (get-token req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$body  (json_parse (server_req_body req))]
+            [$texts (get $body "texts")]
+            [$lang  (or (get $body "language") "ko")]
+            [$cfg   (get-cfg $uid $token)]]
+        (cond
+          [(nil? $cfg)   (res-err 400 "AWS 자격증명이 없습니다")]
+          [(nil? $texts) (res-err 400 "texts 배열이 필요합니다")]
+          [(> (length $texts) 25) (res-err 400 "최대 25개까지 가능합니다")]
+          [true
+            (let [[$r (comp-batch-sentiment $cfg $texts $lang)]
+                  [$results (or (get (get $r "data") "ResultList") [])]]
+              (log-ai $uid "comprehend" "batch-sentiment" (str (length $texts) "개 텍스트") $r)
+              (if (get $r "ok")
+                (res-ok {:results $results :count (length $results)})
+                (res-err 502 (str "BatchSentiment 오류: " (json_stringify (get $r "data"))))))]))))))
+
+;; GET /api/ai/logs — AI 작업 이력
+(server_get "/api/ai/logs" (fn [req]
+  (let [[$uid (get-uid req)]]
+    (if (nil? $uid) (res-401)
+      (let [[$logs (db_query DB
+                    "SELECT service,operation,input_summary,result_summary,ok,called_at FROM ai_logs WHERE user_id=? ORDER BY called_at DESC LIMIT 100"
+                    [$uid])]]
+        (res-ok {:logs $logs :count (length $logs)}))))))
+
+(println (str "☁ " SERVICE_NAME " listening on :" PORT))
+(server_start PORT)

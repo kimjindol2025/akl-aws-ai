@@ -1,0 +1,62 @@
+;; AWS Comprehend 헬퍼 (자연어 처리 NLP)
+;; sigv4.fl 로드 후 사용
+
+(defn comp-host [$region]
+  (str "comprehend." $region ".amazonaws.com"))
+
+(defn comp-call [$cfg $target $body-map]
+  (let [[$region (get $cfg "region")]
+        [$host   (comp-host $region)]
+        [$body   (json_stringify $body-map)]
+        [$sign   (aws-sign4 $cfg {:method "POST" :path "/" :host $host :service "comprehend" :body $body})]
+        [$url    (str "https://" $host "/")]
+        [$hdrs   {"Content-Type"  "application/x-amz-json-1.1"
+                  "X-Amz-Target" $target
+                  "Authorization" (get $sign "Authorization")
+                  "x-amz-date"   (get $sign "x-amz-date")
+                  "Host"         $host}]
+        [$res    (http_request "POST" $url $hdrs $body)]
+        [$status (get $res "status")]
+        [$ok     (and (>= $status 200) (< $status 300))]]
+    {:ok $ok :status $status :data (json_parse (get $res "body"))}))
+
+;; 감정 분석 (POSITIVE / NEGATIVE / NEUTRAL / MIXED)
+(defn comp-detect-sentiment [$cfg $text $lang]
+  (comp-call $cfg "Comprehend_20171127.DetectSentiment"
+    {"Text"         $text
+     "LanguageCode" (or $lang "ko")}))
+
+;; 개체명 인식 (NER) — 사람, 장소, 날짜, 조직 등
+(defn comp-detect-entities [$cfg $text $lang]
+  (comp-call $cfg "Comprehend_20171127.DetectEntities"
+    {"Text"         $text
+     "LanguageCode" (or $lang "ko")}))
+
+;; 핵심 구문 추출
+(defn comp-detect-keyphrases [$cfg $text $lang]
+  (comp-call $cfg "Comprehend_20171127.DetectKeyPhrases"
+    {"Text"         $text
+     "LanguageCode" (or $lang "ko")}))
+
+;; 언어 감지
+(defn comp-detect-language [$cfg $text]
+  (comp-call $cfg "Comprehend_20171127.DetectDominantLanguage"
+    {"Text" $text}))
+
+;; 문법/품사 분석
+(defn comp-detect-syntax [$cfg $text $lang]
+  (comp-call $cfg "Comprehend_20171127.DetectSyntax"
+    {"Text"         $text
+     "LanguageCode" (or $lang "en")}))
+
+;; PII(개인식별정보) 감지
+(defn comp-detect-pii [$cfg $text $lang]
+  (comp-call $cfg "Comprehend_20171127.DetectPiiEntities"
+    {"Text"         $text
+     "LanguageCode" (or $lang "en")}))
+
+;; 배치 감정 분석 (최대 25개)
+(defn comp-batch-sentiment [$cfg $texts $lang]
+  (comp-call $cfg "Comprehend_20171127.BatchDetectSentiment"
+    {"TextList"     $texts
+     "LanguageCode" (or $lang "ko")}))

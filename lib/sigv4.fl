@@ -1,0 +1,47 @@
+;; AWS Signature Version 4 (akl-aws-data 전용 복사본)
+
+(defn iso-to-date [$iso]
+  (str_replace (str_slice $iso 0 10) "-" ""))
+
+(defn iso-to-datetime [$iso]
+  (str (iso-to-date $iso) "T" (str_replace (str_slice $iso 11 19) ":" "") "Z"))
+
+(defn make-signing-key [$secret $date $region $service]
+  (let [[$k1 (auth_hmac $date          (str "AWS4" $secret))]
+        [$k2 (auth_hmac $region        $k1)]
+        [$k3 (auth_hmac $service       $k2)]
+        [$k4 (auth_hmac "aws4_request" $k3)]]
+    $k4))
+
+(defn make-canonical-request [$method $path $query $signed-headers $body]
+  (str $method "\n" $path "\n" $query "\n" $signed-headers "\n" "\n" (auth_sha256 $body)))
+
+(defn make-string-to-sign [$datetime $date $region $service $canonical-request]
+  (str "AWS4-HMAC-SHA256\n"
+       $datetime "\n"
+       $date "/" $region "/" $service "/aws4_request\n"
+       (auth_sha256 $canonical-request)))
+
+(defn aws-sign4 [$cfg $opts]
+  (let [[$now     (now_iso)]
+        [$date    (iso-to-date $now)]
+        [$dt      (iso-to-datetime $now)]
+        [$method  (or (get $opts "method") "GET")]
+        [$path    (or (get $opts "path") "/")]
+        [$query   (or (get $opts "query") "")]
+        [$service (or (get $opts "service") "s3")]
+        [$body    (or (get $opts "body") "")]
+        [$host    (or (get $opts "host") (str $service "." (get $cfg "region") ".amazonaws.com"))]
+        [$region  (get $cfg "region")]
+        [$ak      (get $cfg "access-key")]
+        [$sk      (get $cfg "secret")]
+        [$can-hdrs (str "host:" $host "\n" "x-amz-date:" $dt "\n")]
+        [$signed-names "host;x-amz-date"]
+        [$cr   (make-canonical-request $method $path $query $can-hdrs $body)]
+        [$sts  (make-string-to-sign $dt $date $region $service $cr)]
+        [$skey (make-signing-key $sk $date $region $service)]
+        [$sig  (auth_hmac $sts $skey)]
+        [$scope (str $date "/" $region "/" $service "/aws4_request")]]
+    {:Authorization (str "AWS4-HMAC-SHA256 Credential=" $ak "/" $scope ", SignedHeaders=" $signed-names ", Signature=" $sig)
+     :x-amz-date   $dt
+     :host         $host}))

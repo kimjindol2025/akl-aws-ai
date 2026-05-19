@@ -1,20 +1,25 @@
 FREEDOC {
-  version: 1
-  spec: "2026-05"
+  version: 2
+  entry: app/server.fl
 }
-
 IDENTITY {
-  what: akl-aws-ai
-  domain: akl-platform
-  lang: nodejs
+  what: akl_aws_ai
+  domain: akl_platform
+  lang: freelang_v11
+  purpose: aws_ai_services_gateway
 }
-
 POSITION {
-  status: in_progress
-  current: production
+  status: done
+  stage: "production"
+  current: rekognition_comprehend
+  next: [textract, polly]
+  note: "Rekognition+Comprehend 게이트웨이. 이미지분석·자연어처리. port 40302"
 }
-
 MAP {
-  entry: index.js
+  entry: app/server.fl
 }
-
+FIXED {
+  port: 40302
+  db: sqlite
+  aws_services: [rekognition, comprehend]
+}
